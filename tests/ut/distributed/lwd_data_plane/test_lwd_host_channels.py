@@ -52,8 +52,8 @@ def _instance(identity: int, prefix: str, *, cloud: bool) -> dict[str, Any]:
     if cloud:
         dp["ctrl_port"] = 5550 + identity
         dp["data_port"] = CLOUD_DATA_PORT + identity
-    # The scene validator needs coordination on every instance; an edge also
-    # needs an HTTP endpoint and a key file.
+    # Multi-connection topologies need coordination on every instance; an
+    # edge also needs an HTTP endpoint and a key file.
     dp_coordination: dict[str, Any] = {"enabled": True}
     if not cloud:
         dp_coordination["control_url"] = f"http://10.9.0.{identity + 1}:8100"
