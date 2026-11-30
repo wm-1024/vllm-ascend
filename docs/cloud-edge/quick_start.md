@@ -79,7 +79,7 @@ docker run -itd --privileged \
 ```commandline
 deployment:
   mode: 0   #标识使用边云协同
-  scene: single_instance    #标识部署单实例
+  scene: single_instance    #场景标签（single_instance/cloud_share/lwd_cluster 属于同一全连接拓扑族，标签不再约束形状，部署形状由 edges/clouds 列表决定）
   hccl_world_size: 5        #设置为边云一共使用多少张npu卡
   edges_num: 1              #标识使用一个边侧服务
   clouds_num: 1             #标识使用一个云侧服务
@@ -109,6 +109,49 @@ clouds:                     #标识云侧配置
 instance_links:
 - edge: 0
   cloud: 0
+```
+
+说明：非 edge_share 场景下 `instance_links` 按边云全连接自动派生，上例中的显式声明可以省略。扩容不需要更换场景标签或另换一套 YAML，直接编辑 `edges`/`clouds` 列表即可：
+
+(3a) 从单实例扩到多边/多云
+
+- 在 `edges`/`clouds` 中增删条目，并同步更新 `edges_num`、`clouds_num`、`hccl_world_size` 和各实例 `ranks`（全体实例的 ranks 必须从 0 开始连续覆盖）。
+- 拓扑中边或云多于一个时，每个实例必须配置 `coordination` 且 `enabled: true`；多边共享云时建议为每个边配置独立的 `consumer_id`（租户隔离标识）。
+
+```commandline
+edges:
+- id: 0
+  dp:
+  - dp_idx: 0
+    addr: <边侧业务面IP 0>
+    ranks:
+    - 0
+  coordination:
+    enabled: true
+    consumer_id: enterprise-a    #每个边独立配置
+- id: 1
+  dp:
+  - dp_idx: 0
+    addr: <边侧业务面IP 1>
+    ranks:
+    - 5
+  coordination:
+    enabled: true
+    consumer_id: enterprise-b
+clouds:
+- id: 0
+  dp:
+  - dp_idx: 0
+    addr: <云侧业务面IP>
+    ranks:
+    - 1
+    - 2
+    - 3
+    - 4
+    ctrl_port: <port>
+  coordination:
+    enabled: true
+    listen_host: 0.0.0.0
 ```
 (3) 边云协同服务部署
 

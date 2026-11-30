@@ -76,7 +76,7 @@ docker exec -it <container-name> bash
 ```commandline
 deployment:
   mode: 0   #标识使用边云协同
-  scene: single_instance    #标识部署单实例
+  scene: single_instance    #场景标签，部署形状由 edges/clouds 列表决定，扩容无需换标签（参见快速入门）
   hccl_world_size: 9        #设置为边云一共使用多少张npu卡
   edges_num: 1              #标识使用一个边侧服务
   clouds_num: 1             #标识使用一个云侧服务
