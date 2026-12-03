@@ -174,9 +174,10 @@ def _instance(identity: int, prefix: str, *, cloud: bool) -> dict[str, Any]:
         dp["data_port"] = CLOUD_DATA_PORT + identity
         dp["coord_port"] = 8100 + identity
         dp["coord_url"] = f"http://{prefix}.{identity + 1}:{8100 + identity}"
-    # The scene validator needs an enabled coordination block on every
-    # instance; an edge also needs a key file. The cloud's HTTP endpoint
-    # lives on its own DP block (coord_port/coord_url) on this schema.
+    # Multi-connection topologies need an enabled coordination block on
+    # every instance; an edge also needs a key file. The cloud's HTTP
+    # endpoint lives on its own DP block (coord_port/coord_url) on this
+    # schema.
     dp_coordination: dict[str, Any] = {"enabled": True}
     if not cloud:
         dp_coordination["tenant_key_file"] = f"/etc/lwd/tenant-{identity}.key"
