@@ -41,6 +41,8 @@ def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
     inputs.add_prompt_chunk("req", start=2, prompt_len=4, spans=[], embeds=weight[2:])
 
     record = inputs._records["req"]
+    assert not record.tail_complete
+    inputs._resolve_tail("req", record, 4)
     assert record.tail_complete
     assert record.tail_cells.tolist() == [3, 2]
 
@@ -105,7 +107,10 @@ def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramIn
         query_start_loc_np=np.array([0, 2], dtype=np.int32),
     )
     assembler._inject_window_extras(LwdStagedWindow(device_payload, None, plan), view)
-    assert engram._records["req"].tail_cells.tolist() == [1, 0]
+    record = engram._records["req"]
+    assert not record.tail_complete
+    engram._resolve_tail("req", record, 2)
+    assert record.tail_cells.tolist() == [1, 0]
     torch.testing.assert_close(engram._hashes[:2], hashes)
     return assembler, engram
 
