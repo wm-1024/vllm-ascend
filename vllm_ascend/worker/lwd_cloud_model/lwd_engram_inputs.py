@@ -8,10 +8,9 @@ hash (the V4.1 model's ``prepare_engram_inputs``) what the edge sent instead:
   step's prompt rows (UP payload), replacing the native hashes of those rows;
 * the lookback window: for decode steps whose n-gram still reaches the
   prompt, the ids of the prompt tail, looked back up from the embeddings the
-  tail rows carry on the UP payload (``LwdEmbedLookup``). The rows are copied
-  aside as they arrive and looked up when the request first reads its
-  look-back window, so the lookup's device sync and cross-rank reduce stay out
-  of the prefill step that carries the prompt;
+  tail rows carry on the UP payload (``LwdEmbedLookup``). The rows are staged
+  and looked up in the chunk that carries them, so the lookup's device sync
+  waits on that chunk's own copies instead of a later step's prefill forward;
 * the model ``input_ids``: real ids on decode rows, 0 on prompt rows except
   the public image placeholder ids that MoE ``bias_vl`` and the Engram dead
   mask read.
@@ -220,14 +219,16 @@ class LwdEngramInputs:
         spans: list[int],
         embeds: torch.Tensor,
     ) -> None:
-        """Create the record on the first received chunk and stage the prompt tail.
+        """Create the record on the first received chunk and fill the prompt tail.
 
         The first received chunk can start after zero when prefix caching covers
         the prompt prefix. The full-request spans are supplied on every call and
         are read only when creating the record. The tail is the last
         ``lookback_depth`` prompt positions, so the chunks that carry them stage
-        their embeddings here; the ids are looked up when the request first
-        reads its look-back window.
+        their embeddings and resolve their ids here: at this point the host is
+        at most one step's copies behind the device, while in the look-back step
+        it would already be a whole prefill forward ahead, and the lookup's
+        device sync would wait for that forward.
 
         Args:
             req_id: The request this chunk belongs to.
@@ -244,6 +245,7 @@ class LwdEngramInputs:
             record = self._new_record(req_id, prompt_len, spans)
             self._records[req_id] = record
         self._stage_tail(record, start, prompt_len, embeds)
+        self._resolve_tail(req_id, record, prompt_len)
 
     def _new_record(self, req_id: str, prompt_len: int, spans: list[int]) -> _LwdEngramRecord:
         """A record with its image spans and an empty tail.
@@ -270,12 +272,13 @@ class LwdEngramInputs:
         prompt_len: int,
         embeds: torch.Tensor,
     ) -> None:
-        """Copy the tail rows this chunk carries aside for a later lookup.
+        """Copy the tail rows this chunk carries aside for the lookup.
 
-        Only the copy happens here. It is enqueued ahead of this step's forward,
-        so reading the shared window buffer costs nothing extra, and the ids are
-        not needed before the request enters its look-back window: the lookup
-        itself is left to ``_resolve_tail``.
+        Only the copy happens here, with Python-int rows on both sides: a device
+        index tensor would be a synchronous H2D that parks the host until every
+        transfer queued for this step has landed, and would report their whole
+        latency as this staging step. The ids are resolved immediately after, by
+        ``_resolve_tail``.
         """
         depth = self.dims.lookback_depth
         positions = prompt_len - 1 - np.arange(depth)
@@ -301,11 +304,12 @@ class LwdEngramInputs:
     def _resolve_tail(self, req_id: str, record: _LwdEngramRecord, prompt_len: int) -> None:
         """Recover the ids of the tail rows staged so far.
 
-        Runs when the request first reads its look-back window rather than when
-        its prompt arrives: the lookup syncs the device and reduces across the
-        TP ranks, which the prefill step carrying the prompt cannot spare. A
-        row matching no table row is logged and left as an empty window cell,
-        so one bad lookup does not take down the service.
+        Runs at the end of the chunk that stages them, not when the request
+        reads its look-back window: the lookup syncs the device, and by then the
+        host has run ahead into the next step. ``_window_host`` keeps calling it
+        as a fallback for a tail split across chunks. A row matching no table
+        row is logged and left as an empty window cell, so one bad lookup does
+        not take down the service.
         """
         if record.tail_complete or record.tail_embeds is None or record.tail_staged is None:
             return
