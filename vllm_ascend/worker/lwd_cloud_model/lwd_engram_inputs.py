@@ -291,10 +291,12 @@ class LwdEngramInputs:
                 dtype=embeds.dtype,
                 device=embeds.device,
             )
-        rows = torch.from_numpy(np.flatnonzero(mine)).to(embeds.device)
-        offsets = torch.from_numpy(positions[mine] - start).to(embeds.device)
-        record.tail_embeds[rows] = embeds[offsets]
-        staged[mine] = True
+        # Python-int rows on both sides: a device index tensor would be a
+        # synchronous H2D, which parks the host behind this step's prompt-window
+        # copy, broadcast and device copy, and reports their whole latency here.
+        for slot, offset in zip(np.flatnonzero(mine).tolist(), (positions[mine] - start).tolist()):
+            record.tail_embeds[slot].copy_(embeds[offset])
+            staged[slot] = True
 
     def _resolve_tail(self, req_id: str, record: _LwdEngramRecord, prompt_len: int) -> None:
         """Recover the ids of the tail rows staged so far.
@@ -311,22 +313,23 @@ class LwdEngramInputs:
         if not pending.any():
             return
         positions = prompt_len - 1 - np.arange(self.dims.lookback_depth)
-        rows = torch.from_numpy(np.flatnonzero(pending)).to(record.tail_embeds.device)
+        slots = np.flatnonzero(pending).tolist()
+        tail_embeds = torch.stack([record.tail_embeds[slot] for slot in slots])
         started = time.monotonic()
-        ids = self._embed_lookup.lookup(record.tail_embeds[rows])
+        ids = self._embed_lookup.lookup(tail_embeds)
         lookup_ms = (time.monotonic() - started) * 1000.0
         if any(id_ == LWD_NO_EMBED_ROW for id_ in ids):
             missing_positions = positions[pending][np.asarray(ids) == LWD_NO_EMBED_ROW].tolist()
             lwd_logger.error(
                 "[LWD] Engram tail of %s at prompt positions %s holds %d embedding row(s) matching no row "
                 "of the cloud's embedding table: the edge and the cloud serve different weights, or the "
-                "rows arrived corrupted; missing_positions=%s lookup_ids=%s rows=%s prompt_len=%d",
+                "rows arrived corrupted; missing_positions=%s lookup_ids=%s slots=%s prompt_len=%d",
                 req_id,
                 positions[pending].tolist(),
                 ids.count(LWD_NO_EMBED_ROW),
                 missing_positions,
                 ids,
-                rows.tolist(),
+                slots,
                 prompt_len,
             )
         record.tail_cells[pending] = ids
