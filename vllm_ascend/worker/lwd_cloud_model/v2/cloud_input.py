@@ -158,15 +158,24 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             return
         import torch.distributed as dist
 
-        index_tensor = torch.tensor(indices, dtype=torch.int64, device=self.device)
-        lookahead = next_prompt_embeds.index_select(0, index_tensor)
+        # [embed-azy] Python-int rows: a device index tensor would be a
+        # synchronous H2D that parks the host behind this step's prompt-window
+        # transfers, and the enclosing lap used to report their whole latency.
+        started = time.monotonic()
+        lookahead = torch.stack([next_prompt_embeds[index] for index in indices])
+        self._embed_trace.lap("lookahead_pack", started)
+        started = time.monotonic()
         dist.broadcast(
             lookahead,
             src=self._up_source_rank(connection, tp.ranks),
             group=tp.device_group,
             async_op=True,
         ).wait()
-        next_prompt_embeds.index_copy_(0, index_tensor, lookahead)
+        self._embed_trace.lap("lookahead_bcast", started)
+        started = time.monotonic()
+        for slot, index in enumerate(indices):
+            next_prompt_embeds[index].copy_(lookahead[slot])
+        self._embed_trace.lap("lookahead_write", started)
         # Non-source ranks skip the local staging copy, so this is where their
         # written rows are recorded for the next step's stale-row cleanup.
         self._lookahead_rows.update(indices)
