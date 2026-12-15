@@ -101,7 +101,80 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
     def _up_source_rank(self, connection: LwdConnectionId, ranks: list[int]) -> int:
         if self._up_src_ranks is None:
             return ranks[0]
-        return self._up_src_ranks[connection]
+        source = self._up_src_ranks.get(connection)
+        if source is None:
+            raise RuntimeError(
+                f"[LWD] connection {connection} has no UP source rank; the "
+                "connection was retired while requests still reference it"
+            )
+        return source
+
+    def _host_window_check(
+        self,
+        plan: list[LwdPromptWindow],
+        view: LwdCloudBatchView,
+    ) -> int:
+        """Pre-validate host staging state on the endpoint rank only.
+
+        Returns 1 when any window fails validation, 0 otherwise. Run before
+        any payload collective so a failure is raised on the whole TP group
+        (via _verify_collective_contract) instead of raising on the endpoint
+        alone while the other ranks hang forever inside the HCCL broadcast.
+        """
+        assert self.prompt_stage is not None
+        for window in plan:
+            if self.prompt_stage.consumed_rows(window.req_id) != window.start:
+                return 1
+            _, numel, _ = self.prompt_stage.segment_for(window.req_id, window.rows)
+            if numel != window.rows * self.hidden_size:
+                return 1
+            if self.prompt_stage.take_req(window.req_id) is None:
+                return 1
+            if self.enable_lookahead:
+                next_row = window.start + window.rows
+                if (
+                    next_row < int(view.prompt_len_np[window.req_index])
+                    and next_row >= int(self.prompt_stage.recv_rows(window.req_id))
+                ):
+                    return 1
+        return 0
+
+    def _verify_collective_contract(
+        self,
+        numel: int,
+        host_error: int,
+        tp: Any,
+        connection: LwdConnectionId,
+    ) -> None:
+        """Shape-stable contract check before every LWD payload broadcast.
+
+        The payload collectives in _harvest_window/_broadcast_lookahead derive
+        their shapes from per-rank host state. If those derivations drift
+        apart, the mismatch never surfaces in Python: the HCCL kernel traps
+        on device (aivec EZ9999, same PC on every rank, DIST ERR02005) and
+        later stream syncs fail with 507035. This check uses a fixed-shape
+        [2] int64 all_reduce (safe under any payload drift) so a mismatch or
+        an endpoint host-staging failure makes the whole group raise
+        deterministically in Python with the offending connection in the
+        message.
+        """
+        import torch.distributed as dist
+
+        flag = torch.tensor([numel, host_error], dtype=torch.int64, device=self.device)
+        dist.all_reduce(flag, group=tp.device_group, async_op=True).wait()
+        total_numel, total_errors = int(flag[0].item()), int(flag[1].item())
+        if total_errors:
+            raise RuntimeError(
+                f"[LWD] host staging validation failed on the endpoint rank "
+                f"for connection {connection} (failures={total_errors}); "
+                "failing the whole TP group before the payload broadcast"
+            )
+        if total_numel != numel * tp.world_size:
+            raise RuntimeError(
+                f"[LWD] broadcast shape contract violated for connection "
+                f"{connection}: local numel={numel}, group sum={total_numel}, "
+                f"expected={numel * tp.world_size}"
+            )
 
     def _harvest_window(
         self,
@@ -114,6 +187,12 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
 
         tp = get_tp_group()
         source_rank = self._up_source_rank(connection, tp.ranks)
+        numel = sum(window.rows for window in plan) * self._elements_per_row()
+        if tp.world_size > 1:
+            host_error = (
+                self._host_window_check(plan, view) if source_rank == self._local_rank else 0
+            )
+            self._verify_collective_contract(numel, host_error, tp, connection)
         if source_rank == self._local_rank:
             device_payload, window_index, _ = super()._harvest_window(
                 plan,
@@ -122,7 +201,6 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
                 connection,
             )
         else:
-            numel = sum(window.rows for window in plan) * self._elements_per_row()
             device_payload = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
             window_index = None
         if tp.world_size > 1:
@@ -144,10 +222,14 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
         if not self.enable_lookahead:
             return
         indices = self._lookahead_indices(plan, view)
-        if not indices:
-            return
         tp = get_tp_group()
         if tp.world_size == 1:
+            return
+        # The contract check runs even when local indices are empty: an
+        # empty/non-empty split across ranks is itself a drift that must
+        # fail fast instead of hanging the non-empty side in the broadcast.
+        self._verify_collective_contract(len(indices), 0, tp, connection)
+        if not indices:
             return
         import torch.distributed as dist
 
