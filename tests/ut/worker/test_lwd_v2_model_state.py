@@ -54,7 +54,7 @@ def _cloud_config(tmp_path: Path, layer_type: str) -> VllmConfig:
         yaml.safe_dump(
             {
                 "deployment": {
-                    "scene": "lwd_cluster",
+                    "scene": "maas",
                     "hccl_world_size": 2,
                     "edges_num": 1,
                     "clouds_num": 1,
